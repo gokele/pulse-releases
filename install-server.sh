@@ -55,11 +55,34 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-case "$PORT" in
-  ''|*[!0-9]*) echo "端口必须是数字：$PORT" >&2; exit 2 ;;
-esac
-if [ "$PORT" -lt 1 ] || [ "$PORT" -gt 65535 ]; then
-  echo "端口超出范围：$PORT" >&2
+# 和服务端一样，采用最后一个有效赋值，支持 export、空白和成对引号。
+# 只改端口时保留原来的监听范围，尤其不能把回环地址扩大为所有接口。
+LISTEN_LINE=""
+if [ -f "$CONF_FILE" ]; then
+  RECORD="$(awk '
+    /^[[:space:]]*(export [[:space:]]*)?PULSE_LISTEN[[:space:]]*=/ {
+      line = NR
+      sub(/^[^=]*=[[:space:]]*/, "")
+      sub(/[[:space:]]+$/, "")
+      if (/^".*"$/ || /^\047.*\047$/) $0 = substr($0, 2, length($0)-2)
+      addr = $0
+    }
+    END { if (line) print line ":" addr }
+  ' "$CONF_FILE")"
+  if [ -n "$RECORD" ]; then
+    LISTEN_LINE="${RECORD%%:*}"
+    ADDR="${RECORD#*:}"
+    if [[ ! "$ADDR" =~ ^(\[[^][]+\]|[^:[:space:]]*):([0-9]+)$ ]]; then
+      echo "无法识别 $CONF_FILE 第 $LISTEN_LINE 行的监听地址，请检查 PULSE_LISTEN" >&2
+      exit 2
+    fi
+    if [ "$PORT_SET" = 0 ]; then PORT="${ADDR##*:}"; fi
+  fi
+fi
+
+# 先限制位数再做整数比较，避免超长数字让 test 报错后继续安装。
+if [[ ! "$PORT" =~ ^[0-9]{1,5}$ ]] || [ "$PORT" -lt 1024 ] || [ "$PORT" -gt 65535 ]; then
+  echo "监听端口必须是 1024 到 65535 之间的整数" >&2
   exit 2
 fi
 
@@ -87,7 +110,9 @@ fi
 
 TMP="$(mktemp)"
 SUMS="$(mktemp)"
-trap 'rm -f "$TMP" "$SUMS"' EXIT
+STAGED_BIN=""
+STAGED_CONF=""
+trap 'rm -f "$TMP" "$SUMS" "${STAGED_BIN:-}" "${STAGED_CONF:-}"' EXIT
 
 # --- 取得二进制 -----------------------------------------------------------
 if [ -n "$HERE" ] && [ -f "$HERE/pulse-server" ]; then
@@ -95,7 +120,7 @@ if [ -n "$HERE" ] && [ -f "$HERE/pulse-server" ]; then
   cp "$HERE/pulse-server" "$TMP"
 elif [ -n "$BINARY_URL" ]; then
   echo "下载 ${BINARY_URL}（已指定直链，跳过校验和比对）"
-  if ! curl -fsSL --retry 3 --connect-timeout 15 -o "$TMP" "$BINARY_URL"; then
+  if ! curl -fsSL --retry 3 --connect-timeout 15 --max-time 300 -o "$TMP" "$BINARY_URL"; then
     echo "下载失败：${BINARY_URL}" >&2
     exit 1
   fi
@@ -106,12 +131,12 @@ else
     BASE="https://github.com/${REPO}/releases/download/${RELEASE}"
   fi
   echo "下载 ${BASE}/${ASSET}"
-  if ! curl -fsSL --retry 3 --connect-timeout 15 -o "$TMP" "${BASE}/${ASSET}"; then
+  if ! curl -fsSL --retry 3 --connect-timeout 15 --max-time 300 -o "$TMP" "${BASE}/${ASSET}"; then
     echo "下载失败：${BASE}/${ASSET}" >&2
     echo "请确认这台机器能访问 GitHub；也可以下载发布包后离线安装" >&2
     exit 1
   fi
-  if ! curl -fsSL --retry 3 --connect-timeout 15 -o "$SUMS" "${BASE}/checksums.txt"; then
+  if ! curl -fsSL --retry 3 --connect-timeout 15 --max-time 300 -o "$SUMS" "${BASE}/checksums.txt"; then
     echo "下载 checksums.txt 失败，无法校验二进制，已放弃安装" >&2
     exit 1
   fi
@@ -153,7 +178,9 @@ mkdir -p "$INSTALL_DIR" "$DATA_DIR"
 FIRST_RUN=0
 [ -f "$DATA_DIR/pulse.db" ] || FIRST_RUN=1
 
-install -m 0755 "$TMP" "$INSTALL_DIR/pulse-server"
+# 同目录暂存，配置和服务单元准备好后再原子替换，复制中断不影响旧程序。
+STAGED_BIN="$(mktemp "$INSTALL_DIR/.pulse-server.XXXXXXXX")"
+install -m 0755 "$TMP" "$STAGED_BIN"
 # 二进制、配置、数据都在 $INSTALL_DIR 下，整个交给服务账号：
 # 后台的「更新服务端」要在这里写临时文件并改名覆盖旧二进制，
 # 改名要的是目录写权限。不需要就地升级的话，可以只 chown data 子目录，
@@ -164,8 +191,11 @@ chown -R pulse:pulse "$INSTALL_DIR"
 #
 # 已存在的文件是用户自己维护的，默认一个字都不动 —— 只有显式传了 --port
 # 才去改那一行。否则「先放好配置再跑安装脚本」会被悄悄改回默认端口。
+if [ ! -f "$CONF_FILE" ] || [ "$PORT_SET" = 1 ]; then
+  STAGED_CONF="$(mktemp "$INSTALL_DIR/.server.env.XXXXXXXX")"
+fi
 if [ ! -f "$CONF_FILE" ]; then
-  cat > "$CONF_FILE" <<ENVFILE
+  cat > "$STAGED_CONF" <<ENVFILE
 # Pulse 服务端配置。改完执行 systemctl restart ${SERVICE} 生效。
 # 其余设置（站点名、访客密码、上报节奏、保留天数…）都在后台改，不在这里。
 
@@ -179,20 +209,17 @@ PULSE_LISTEN=:${PORT}
 #PULSE_GITHUB_API=https://你的镜像/
 ENVFILE
 elif [ "$PORT_SET" = "1" ]; then
-  if grep -q '^PULSE_LISTEN=' "$CONF_FILE"; then
-    sed -i "s|^PULSE_LISTEN=.*|PULSE_LISTEN=:${PORT}|" "$CONF_FILE"
+  if [ -n "$LISTEN_LINE" ]; then
+    sed -E "${LISTEN_LINE}s/:[0-9]+(['\"]?[[:space:]]*)$/:${PORT}\\1/" "$CONF_FILE" > "$STAGED_CONF"
   else
-    printf 'PULSE_LISTEN=:%s\n' "$PORT" >> "$CONF_FILE"
+    cat "$CONF_FILE" > "$STAGED_CONF"
+    printf '\nPULSE_LISTEN=:%s\n' "$PORT" >> "$STAGED_CONF"
   fi
 else
-  # 沿用已有配置，把实际端口读出来用于最后的提示
-  # 贪婪匹配到最后一个冒号，IPv6 的 [::1]:8080 也能取对
-  EXISTING="$(sed -n 's|^PULSE_LISTEN=.*:\([0-9][0-9]*\)[[:space:]]*$|\1|p' "$CONF_FILE" | tail -1)"
-  [ -n "$EXISTING" ] && PORT="$EXISTING"
   echo "沿用已有配置 $CONF_FILE（要改端口请带 --port）"
 fi
-chmod 0640 "$CONF_FILE"
-chown pulse:pulse "$CONF_FILE"
+chmod 0640 "${STAGED_CONF:-$CONF_FILE}"
+chown pulse:pulse "${STAGED_CONF:-$CONF_FILE}"
 
 cat > "/etc/systemd/system/${SERVICE}.service" <<UNIT
 [Unit]
@@ -234,6 +261,10 @@ UNIT
 
 systemctl daemon-reload
 systemctl enable "$SERVICE" >/dev/null 2>&1 || true
+if [ -n "$STAGED_CONF" ]; then mv -f "$STAGED_CONF" "$CONF_FILE"; fi
+mv -f "$STAGED_BIN" "$INSTALL_DIR/pulse-server"
+# 只有完成手动替换后才清理旧版本的自动回滚标记和备份。
+rm -f "$INSTALL_DIR/pulse-server.pending" "$INSTALL_DIR/pulse-server.prev"
 systemctl restart "$SERVICE"
 sleep 2
 
